@@ -1,1 +1,3 @@
-PUSH_URL=rtsp://publish:<推流密码>@101.37.173.146:8554/cam
+# 局域网 MediaMTX（当前电脑 192.168.0.104）。密码不要提交。
+PUSH_URL=rtsp://publish:<推流密码>@192.168.0.104:8554/cam
+

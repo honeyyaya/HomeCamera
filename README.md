@@ -1,13 +1,31 @@
 # camera-board
 
-幽燕 Hi3516CV610（SC4336P）板上用到的程序。板子自己把 H.265 画面推到云上的 MediaMTX，家里电脑和代理都不参与。
+幽燕 Hi3516CV610（SC4336P）板上用到的程序。板子把 H.265 推到局域网里的 MediaMTX（当前跑在家里电脑 `192.168.0.104:8554/cam`），不再走云服务器。
 
-关键词：Hi3516CV610、SC4336P、sample_venc、RTSP、H.265、554、rtsp_push、MediaMTX、8554、dropbear、i2c、0x3221、正装
+关键词：Hi3516CV610、SC4336P、sample_venc、RTSP、H.265、554、rtsp_push、MediaMTX、8554、dropbear、i2c、0x3221、正装、M12、2.8mm
 
 ```text
 镜头 -> sample_venc 编码 H.265 -> 板内 rtsp://127.0.0.1:554/live.h265
-     -> rtsp_push 原样转发（TCP）-> 云上 MediaMTX :8554/cam -> 手机 VLC
+     -> rtsp_push 原样转发（TCP）-> 电脑 MediaMTX :8554/cam -> 手机 VLC / 浏览器
 ```
+
+## 当前状态（2026-12-12）
+
+- 板子 IP：`192.168.0.106`（WiFi `mirror` 2.4G）。电脑：`192.168.0.104`。
+- 推流：`/youyan/push.conf` 里 `PUSH_URL=rtsp://publish:<推流密码>@192.168.0.104:8554/cam`。云上备份在板上 `/youyan/push.conf.bak.cloud`。
+- 观看（VLC 选 RTP over RTSP / TCP）：`rtsp://view:<观看密码>@192.168.0.104:8554/cam`。本机可用 `127.0.0.1`。浏览器 HLS `http://192.168.0.104:8888/cam`，WebRTC `http://192.168.0.104:8889/cam`。
+- 密码在电脑 `D:\HomeCamera\tools\mediamtx\credentials.txt`，不要写进 git。MediaMTX 启动：`D:\HomeCamera\tools\mediamtx\start.ps1`。
+- 画面 2560×1440 H.265 30fps。相机已正装，开机不再翻转。
+- 已下单 8MP 2.8mm M12 镜头，只换镜头、不换模组。现有传感器仍是 SC4336P 1/3" 4MP，换镜头后编码分辨率不变。
+
+## 访问板子
+
+有网优先 SSH，串口留着应急。
+
+- SSH：`ssh root@192.168.0.106`，只认密钥（本机 `~\.ssh\id_ed25519`），传文件 `scp -O`。地址变了扫 `192.168.0.0/24` 的 22 端口。
+- 串口：`USB-SERIAL CH340 (COM3)`，115200 8N1，无流控，板子左侧 20 号 UART0，`root` 无密码。也可用 `python host/sercmd.py "命令"`。
+
+不要再对板子的 `:554` 开额外拉流（ffprobe / VLC 直连板子），会把 `sample_venc` 挤掉。只从 MediaMTX `:8554/cam` 看。
 
 ## 目录
 
@@ -49,7 +67,7 @@ chmod +x /youyan/rtsp_push /youyan/i2c_flip
 
 `sample_venc` 也放到 `/youyan/sample_venc`。再把 `board/start.sh` 放到 `/youyan/start.sh`，`board/S95camera` 放到 `/etc/init.d/S95camera`（都要 `chmod 755`），按模板写好 `/youyan/push.conf`。
 
-之后插电就会自己推流，开机后大约 30 秒云上就有画面。日志：
+之后插电就会自己推流，开机后大约 30 秒 MediaMTX 上就有画面。日志：
 
 - `/tmp/start.log`：自启脚本，WiFi 拿到的地址、推流是否拉起。
 - `/tmp/push.log`：出现 `pushing /live.h265 -> ...` 且后面 `fwd N` 持续增长，就是在推。
@@ -80,6 +98,14 @@ make PROGRAMS='dropbear dropbearkey scp' MULTI=1 STATIC=1
 ## 内存划分
 
 板子总共 128MB。U-Boot 里 `mem=64m`，`/youyan/insmod.sh` 的 MMZ 从 `0x44000000` 起 64M，两处要一起改。原来是 `mem=32m`，MMZ `0x42000000` 起 96M，Linux 只剩 2MB 左右可用，推流程序跑不起来。
+
+## 镜头 / 夜视 / 不要做的事
+
+- 座子是 M12×0.5。换广角只换镜头（已买 8MP 2.8mm），不要买整套 GC8613 8MP 模组，`sample_venc` 对不上。
+- 这块 CV610 没有 GDC，鱼眼画面没法硬件去畸变。
+- 没有云台。针脚 7 是 IR-CUT（`/youyan/ircut.sh`，gpio10/11），不是红外灯。针脚 15 的 5V 带不动补光灯。要夜视另买 12V 850nm 光敏灯，不要接到板子 GPIO。
+- 板上装不了 Tailscale：没有 TUN，flash/内存也不够。
+- MediaMTX 以后可以拷到闲置电脑；改闲置机 IP 后再改 `/youyan/push.conf`。
 
 ## 踩过的坑
 
