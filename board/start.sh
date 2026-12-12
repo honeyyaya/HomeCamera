@@ -1,5 +1,5 @@
 #!/bin/sh
-# 板子重启后依次拉起 WiFi、编码、画面翻转、推流。
+# 板子重启后依次拉起 WiFi、编码、推流。
 # 二进制放在 /youyan（ubifs，重启不丢），推流地址写在 /youyan/push.conf。
 BIN=/youyan
 CONF=$BIN/push.conf
@@ -24,9 +24,8 @@ done
 # 标准输入要一直开着：回车两次 sample_venc 就会退出。
 setsid sh -c "trap '' HUP; ( printf '0\nc\n'; sleep 999999 ) | $BIN/sample_venc 0 1" </dev/null >>/tmp/vlog/venc.log 2>&1 &
 
-# 传感器初始化会把翻转寄存器写回 0，要等编码起来后再写。
+# 等编码起来再推流。不再写 i2c_flip：相机已正装，出厂 0x3221=0x00。
 sleep 8
-$BIN/i2c_flip 0 1
 
 if [ ! -f "$CONF" ]; then
     echo "缺少 $CONF，不推流"

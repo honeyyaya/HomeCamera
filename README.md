@@ -2,6 +2,8 @@
 
 幽燕 Hi3516CV610（SC4336P）板上用到的程序。板子自己把 H.265 画面推到云上的 MediaMTX，家里电脑和代理都不参与。
 
+关键词：Hi3516CV610、SC4336P、sample_venc、RTSP、H.265、554、rtsp_push、MediaMTX、8554、dropbear、i2c、0x3221、正装
+
 ```text
 镜头 -> sample_venc 编码 H.265 -> 板内 rtsp://127.0.0.1:554/live.h265
      -> rtsp_push 原样转发（TCP）-> 云上 MediaMTX :8554/cam -> 手机 VLC
@@ -12,8 +14,8 @@
 | 路径 | 作用 |
 | --- | --- |
 | `src/rtsp_push.c` | 板上推流。从本机 RTSP 拉一路，ANNOUNCE/RECORD 推到远端，不重新编码，断开 3 秒后重连。支持 Basic 和 Digest 鉴权。 |
-| `src/i2c_flip.c` | 画面上下翻转。直接写 SC4336P 寄存器 `0x3221=0x60`。 |
-| `board/start.sh` | 依次拉起 WiFi、编码、翻转、推流。板上路径 `/youyan/start.sh`。 |
+| `src/i2c_flip.c` | 手动翻转。写 SC4336P 寄存器 `0x3221`，倒装用 `0x60`。相机已正装，开机不再调用，出厂值 `0x00`。 |
+| `board/start.sh` | 依次拉起 WiFi、编码、推流。板上路径 `/youyan/start.sh`。 |
 | `board/S95camera` | 开机自启。板上路径 `/etc/init.d/S95camera`，在厂家 `S90autorun` 加载驱动之后后台执行 `start.sh`。 |
 | `board/hclog.sh` | 状态记录，板上路径 `/youyan/hclog.sh`，由 `S95camera` 拉起。状态变化时往 flash 写一行，平时 5 分钟一行心跳，断电后还在。 |
 | `board/S50dropbear` | SSH 服务，板上路径 `/etc/init.d/S50dropbear`。只认密钥，不收密码。 |
@@ -49,7 +51,7 @@ chmod +x /youyan/rtsp_push /youyan/i2c_flip
 
 之后插电就会自己推流，开机后大约 30 秒云上就有画面。日志：
 
-- `/tmp/start.log`：自启脚本，WiFi 拿到的地址、翻转是否成功（`n 3` 为成功）。
+- `/tmp/start.log`：自启脚本，WiFi 拿到的地址、推流是否拉起。
 - `/tmp/push.log`：出现 `pushing /live.h265 -> ...` 且后面 `fwd N` 持续增长，就是在推。
 - `/tmp/vlog/venc.log`：编码程序。
 - `/youyan/log/hc.log`（超过 64KB 转存为 `hc.log.1`）：每次开机一行 `=== BOOT n === last alive: <上次最后存活时间>`。
@@ -86,4 +88,4 @@ make PROGRAMS='dropbear dropbearkey scp' MULTI=1 STATIC=1
 - 板上 stderr 重定向到文件时，日志要走 `write()`，只用 `fprintf` 可能一直缓冲不落盘。
 - `sample_venc` 异常退出后 ISP 不会释放，再启动报 `OT_MPI_ISP_MemInit failed with 0xa01c800c`，只能重启板子。不要在内存紧张时跑 `pidof` 这类扫 `/proc` 的命令，曾经把编码进程挤掉。
 - 不要再对板子的 554 开额外的拉流客户端，电脑上的 ffprobe 短连接曾经把 `sample_venc` 弄退出。
-- VPSS 的 `flip_en` 在在线卷绕模式下返回 `0xa007800d`，所以翻转做在传感器寄存器上。
+- VPSS 的 `flip_en` 在在线卷绕模式下返回 `0xa007800d`，翻转只能写传感器寄存器。当前相机正装，`start.sh` 不再跑 `i2c_flip`。倒装时编码起来后再执行 `./i2c_flip 0 1`（`0x3221=0x60`），因为 `sample_venc` 启动会把该寄存器写回 `0x00`。
