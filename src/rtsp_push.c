@@ -5,6 +5,8 @@
  *   ./rtsp_push rtsp://127.0.0.1:554/live.h265 rtsp://publish:密码@服务器:8554/cam
  *
  * 断了会隔 3 秒再连。目标地址要写成 rtsp://用户:密码@主机:端口/路径。
+ * 先连目标再碰本机 554：目标不通时不要占着编码器。转发时目标写不动就丢包，
+ * 避免 TCP 重传把 sample_venc 堵死（路由器重启常见）。
  */
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -12,6 +14,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -281,6 +284,25 @@ static void note(const char *s)
     write(STDERR_FILENO, "\n", 1);
 }
 
+static int64_t now_ms(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+static int wait_writable(int fd, int ms)
+{
+    fd_set wfds;
+    struct timeval tv;
+
+    FD_ZERO(&wfds);
+    FD_SET(fd, &wfds);
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    return select(fd + 1, NULL, &wfds, NULL, &tv);
+}
+
 static int tcp_connect(const char *host, int port)
 {
     struct sockaddr_in addr;
@@ -325,7 +347,16 @@ static int tcp_connect(const char *host, int port)
         return -1;
     }
     fcntl(fd, F_SETFL, flags);
-    tv.tv_sec = 15;
+    {
+        int one = 1;
+        unsigned int uto = 3000;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_USER_TIMEOUT
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &uto, sizeof(uto));
+#endif
+    }
+    tv.tv_sec = 8;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -336,8 +367,21 @@ static int send_all(int fd, const void *data, int len)
 {
     const char *p = data;
     while (len > 0) {
-        int n = (int)send(fd, p, (size_t)len, 0);
-        if (n <= 0) {
+        int n;
+        if (wait_writable(fd, 2000) <= 0) {
+            return -1;
+        }
+        n = (int)send(fd, p, (size_t)len, 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return -2;
+            }
+            return -1;
+        }
+        if (n == 0) {
             return -1;
         }
         p += n;
@@ -777,9 +821,16 @@ static int relay(struct conn *src, struct conn *dst, struct track *tracks, int n
 {
     unsigned char *pkt = malloc(PKT_CAP);
     int count = 0;
+    int flags;
+    int64_t last_ok;
     if (!pkt) {
         return -1;
     }
+    flags = fcntl(dst->fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(dst->fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    last_ok = now_ms();
     for (;;) {
         unsigned char kind;
         fd_set rfds;
@@ -792,7 +843,7 @@ static int relay(struct conn *src, struct conn *dst, struct track *tracks, int n
             FD_ZERO(&rfds);
             FD_SET(src->fd, &rfds);
             FD_SET(dst->fd, &rfds);
-            tv.tv_sec = 15;
+            tv.tv_sec = 5;
             tv.tv_usec = 0;
             if (select(maxfd + 1, &rfds, NULL, NULL, &tv) <= 0) {
                 free(pkt);
@@ -810,6 +861,7 @@ static int relay(struct conn *src, struct conn *dst, struct track *tracks, int n
                 unsigned char hdr[4];
                 int len;
                 int ch;
+                int wr;
                 if (take(src, hdr, 4) < 0) {
                     free(pkt);
                     return -1;
@@ -825,12 +877,24 @@ static int relay(struct conn *src, struct conn *dst, struct track *tracks, int n
                 }
                 ch = map_channel(tracks, ntracks, hdr[1]);
                 hdr[1] = (unsigned char)ch;
-                if (send_all(dst->fd, hdr, 4) < 0 || (len > 0 && send_all(dst->fd, pkt, len) < 0)) {
+                wr = wait_writable(dst->fd, 0);
+                if (wr > 0) {
+                    int s1 = send_all(dst->fd, hdr, 4);
+                    int s2 = (len > 0) ? send_all(dst->fd, pkt, len) : 0;
+                    if (s1 == 0 && s2 == 0) {
+                        last_ok = now_ms();
+                        if (++count % 30000 == 0) {
+                            fprintf(stderr, "fwd %d\n", count);
+                        }
+                    } else if (s1 == -1 || s2 == -1) {
+                        free(pkt);
+                        return -1;
+                    }
+                }
+                if (now_ms() - last_ok > 3000) {
+                    note("dest stalled, drop src");
                     free(pkt);
                     return -1;
-                }
-                if (++count % 30000 == 0) {
-                    fprintf(stderr, "fwd %d\n", count);
                 }
             } else {
                 char msg[HDR_CAP];
@@ -901,10 +965,16 @@ static int run_once(const char *src_text, const char *dst_text)
         return -1;
     }
     note("begin");
+    dst_fd = tcp_connect(dst_url.host, dst_url.port);
+    if (dst_fd < 0) {
+        fprintf(stderr, "连不上目标 %s:%d\n", dst_url.host, dst_url.port);
+        return -1;
+    }
     src_fd = tcp_connect(src_url.host, src_url.port);
     if (src_fd < 0) {
         fprintf(stderr, "连不上源 %s:%d\n", src_url.host, src_url.port);
         note("src connect failed");
+        close(dst_fd);
         return -1;
     }
     note("src connected");
@@ -912,12 +982,14 @@ static int run_once(const char *src_text, const char *dst_text)
     if (rtsp_call(&src, "OPTIONS", src_url.base, NULL, NULL, resp, sizeof(resp)) < 0 ||
         rtsp_call(&src, "DESCRIBE", src_url.base, "Accept: application/sdp\r\n", NULL, resp, sizeof(resp)) < 0) {
         close(src_fd);
+        close(dst_fd);
         return -1;
     }
     body = strstr(resp, "\r\n\r\n");
     if (!body) {
         note("describe has no header end");
         close(src_fd);
+        close(dst_fd);
         return -1;
     }
     note("describe ok");
@@ -926,23 +998,19 @@ static int run_once(const char *src_text, const char *dst_text)
     if (ntracks <= 0) {
         fprintf(stderr, "SDP 里没有轨道\n");
         close(src_fd);
+        close(dst_fd);
         return -1;
     }
     for (i = 0; i < ntracks; i++) {
         snprintf(extra, sizeof(extra), "Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d\r\n", i * 2, i * 2 + 1);
         if (rtsp_call(&src, "SETUP", tracks[i].src, extra, NULL, resp, sizeof(resp)) < 0) {
             close(src_fd);
+            close(dst_fd);
             return -1;
         }
         tracks[i].src_ch = parse_interleaved(resp);
     }
     note("src setup done");
-    dst_fd = tcp_connect(dst_url.host, dst_url.port);
-    if (dst_fd < 0) {
-        fprintf(stderr, "连不上目标 %s:%d\n", dst_url.host, dst_url.port);
-        close(src_fd);
-        return -1;
-    }
     conn_init(&dst, dst_fd, &dst_url);
     rewrite_sdp(sdp, src_url.base, dst_url.base);
     snprintf(extra, sizeof(extra), "Content-Type: application/sdp\r\nContent-Length: %d\r\n", (int)strlen(sdp));

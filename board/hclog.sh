@@ -13,9 +13,14 @@ PLOG=/tmp/push.log
 VLOG=/tmp/vlog/venc.log
 
 mkdir -p $DIR
+reload=0
+[ "$1" = "now" ] && reload=1
 n=$(cat $DIR/bootcnt 2>/dev/null)
-n=$((${n:-0} + 1))
-echo $n > $DIR/bootcnt
+n=${n:-0}
+if [ $reload = 0 ]; then
+    n=$((n + 1))
+    echo $n > $DIR/bootcnt
+fi
 
 w() {
     echo "$(date '+%m-%d %H:%M:%S') up=$(cut -d' ' -f1 /proc/uptime) $*" >> $LOG
@@ -43,9 +48,13 @@ trim() {
 }
 
 [ $(size $LOG) -gt $MAX ] && mv -f $LOG $LOG.1
-w "=== BOOT $n === last alive: $(cat $DIR/alive 2>/dev/null)"
-# 等 start.sh 连上 WiFi、拉起编码和推流后再开始判断
-sleep 60
+if [ $reload = 1 ]; then
+    w "=== hclog reload ==="
+else
+    w "=== BOOT $n === last alive: $(cat $DIR/alive 2>/dev/null)"
+    # 等 start.sh 连上 WiFi、拉起编码和推流后再开始判断
+    sleep 60
+fi
 
 synced=0
 plines=0
@@ -53,6 +62,10 @@ conn=0
 bad=0
 last=
 hb=0
+vencmiss=0
+lastwifi=0
+wdreboot=$(cat $DIR/wdreboot 2>/dev/null)
+wdreboot=${wdreboot:-0}
 while true; do
     ip=$(ifconfig wlan0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
     if [ $synced = 0 ]; then
@@ -101,12 +114,44 @@ while true; do
         sync
     fi
 
-    if [ -z "$ip" ] || [ $pg = 0 ] || [ $venc = 0 ] || [ $push = 0 ]; then
+    # 这台路由器不回 ping，gw=0 不算故障。没地址就重跑 WiFi；编码器没了只能重启板子。
+    if [ -z "$ip" ] || [ "$st" != "COMPLETED" ]; then
+        if [ $((up - lastwifi)) -ge 60 ]; then
+            w "wifi recover st=${st:-?} ip=${ip:-none}"
+            /system/wifi/wifi_start.sh >/dev/null 2>&1
+            lastwifi=$up
+        fi
+    fi
+
+    if [ $venc = 0 ]; then
+        vencmiss=$((vencmiss + 1))
+    else
+        vencmiss=0
+        if [ "$wdreboot" != "0" ]; then
+            wdreboot=0
+            echo 0 > $DIR/wdreboot
+        fi
+    fi
+
+    if [ -z "$ip" ] || [ $venc = 0 ] || [ $push = 0 ]; then
         [ $bad = 0 ] && { w "!! FAULT"; dump; }
         bad=1
     else
         [ $bad = 1 ] && w "recovered"
         bad=0
+    fi
+
+    if [ $vencmiss -ge 3 ]; then
+        wdreboot=$((wdreboot + 1))
+        echo $wdreboot > $DIR/wdreboot
+        if [ $wdreboot -le 3 ]; then
+            w "venc gone, reboot ($wdreboot)"
+            sync
+            reboot
+        else
+            w "venc gone, stop rebooting"
+            vencmiss=0
+        fi
     fi
 
     echo "$(date '+%m-%d %H:%M:%S') up=$up" > $DIR/alive

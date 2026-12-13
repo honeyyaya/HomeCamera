@@ -10,6 +10,10 @@ if ! ifconfig wlan0 2>/dev/null | grep -q 'inet addr'; then
     insmod /system/wifi/ko/rtl8189fs.ko
     /system/wifi/wifi_start.sh RTL8189FS
 fi
+if ! ifconfig wlan0 2>/dev/null | grep -q 'inet addr'; then
+    echo "wifi retry"
+    /system/wifi/wifi_start.sh RTL8189FS
+fi
 ifconfig wlan0 | grep 'inet addr'
 
 # sample_venc 会在当前目录写码流文件，指到 /dev/null 免得写满 flash。

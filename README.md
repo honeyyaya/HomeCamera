@@ -1,6 +1,6 @@
 # camera-board
 
-幽燕 Hi3516CV610（SC4336P）板上用到的程序。板子把 H.265 推到局域网里的 MediaMTX（当前跑在家里电脑 `192.168.0.104:8554/cam`），不再走云服务器。
+幽燕 Hi3516CV610（SC4336P）板上用到的程序。板子把 H.265 推到局域网里的 MediaMTX（闲置机 `192.168.0.109:8554/cam`），外面走 Tailscale `100.113.33.118`。
 
 关键词：Hi3516CV610、SC4336P、sample_venc、RTSP、H.265、554、rtsp_push、MediaMTX、8554、dropbear、i2c、0x3221、正装、M12、2.8mm
 
@@ -9,14 +9,14 @@
      -> rtsp_push 原样转发（TCP）-> 电脑 MediaMTX :8554/cam -> 手机 VLC / 浏览器
 ```
 
-## 当前状态（2026-12-12）
+## 当前状态（2026-12-13）
 
-- 板子 IP：`192.168.0.106`（WiFi `mirror` 2.4G）。电脑：`192.168.0.104`。
-- 推流：`/youyan/push.conf` 里 `PUSH_URL=rtsp://publish:<推流密码>@192.168.0.104:8554/cam`。云上备份在板上 `/youyan/push.conf.bak.cloud`。
-- 观看（VLC 选 RTP over RTSP / TCP）：`rtsp://view:<观看密码>@192.168.0.104:8554/cam`。本机可用 `127.0.0.1`。浏览器 HLS `http://192.168.0.104:8888/cam`，WebRTC `http://192.168.0.104:8889/cam`。
-- 密码在电脑 `D:\HomeCamera\tools\mediamtx\credentials.txt`，不要写进 git。MediaMTX 启动：`D:\HomeCamera\tools\mediamtx\start.ps1`。
+- 板子 IP **写死** `192.168.0.106`（WiFi `mirror` 2.4G）。闲置机 **写死** `192.168.0.109`。开发笔记本 DHCP `192.168.0.104`。
+- 推流：`/youyan/push.conf` 里 `PUSH_URL=rtsp://publish:<推流密码>@192.168.0.109:8554/cam`。不要写成 Tailscale 的 `100.x`。
+- 观看（VLC 选 RTP over RTSP / TCP）：局域网 `rtsp://view:<观看密码>@192.168.0.109:8554/cam`；外面 `rtsp://view:<观看密码>@100.113.33.118:8554/cam`。浏览器 HLS `:8888/cam`，WebRTC `:8889/cam`。
+- 密码在电脑 `D:\HomeCamera\tools\mediamtx\credentials.txt`，不要写进 git。闲置机 MediaMTX：`D:\mediamtx\start.ps1`。
 - 画面 2560×1440 H.265 30fps。相机已正装，开机不再翻转。
-- 已下单 8MP 2.8mm M12 镜头，只换镜头、不换模组。现有传感器仍是 SC4336P 1/3" 4MP，换镜头后编码分辨率不变。
+- 这台路由器 DHCP / 管理面会挂、还不回 ping。板子不再因为网关 ping 失败去要 DHCP。`rtsp_push` 先连 109，目标卡住就丢包，避免把 `sample_venc` 挤掉。细节见 [开发记录-路由器重启推流中断.md](开发记录-路由器重启推流中断.md)。
 
 ## 访问板子
 
@@ -31,13 +31,14 @@
 
 | 路径 | 作用 |
 | --- | --- |
-| `src/rtsp_push.c` | 板上推流。从本机 RTSP 拉一路，ANNOUNCE/RECORD 推到远端，不重新编码，断开 3 秒后重连。支持 Basic 和 Digest 鉴权。 |
+| `src/rtsp_push.c` | 板上推流。先连目标再碰本机 554；目标写不动就丢包，3 秒仍卡住才重连。 |
 | `src/i2c_flip.c` | 手动翻转。写 SC4336P 寄存器 `0x3221`，倒装用 `0x60`。相机已正装，开机不再调用，出厂值 `0x00`。 |
 | `board/start.sh` | 依次拉起 WiFi、编码、推流。板上路径 `/youyan/start.sh`。 |
 | `board/S95camera` | 开机自启。板上路径 `/etc/init.d/S95camera`，在厂家 `S90autorun` 加载驱动之后后台执行 `start.sh`。 |
-| `board/hclog.sh` | 状态记录，板上路径 `/youyan/hclog.sh`，由 `S95camera` 拉起。状态变化时往 flash 写一行，平时 5 分钟一行心跳，断电后还在。 |
+| `board/hclog.sh` | 状态记录，板上路径 `/youyan/hclog.sh`。网关不回 ping 不算故障；没地址会重配 WiFi；编码器连续不在则重启板子。 |
 | `board/S50dropbear` | SSH 服务，板上路径 `/etc/init.d/S50dropbear`。只认密钥，不收密码。 |
 | `board/push.conf.example` | 推流地址模板。复制成板上的 `/youyan/push.conf`，填好密码。 |
+| `board/wifi_start.sh` | 板上 `/system/wifi/wifi_start.sh`。固定 `192.168.0.106`，网关不回 ping 也留着地址。 |
 | `board/insmod.sh` | 板上 `/youyan/insmod.sh`，MMZ 改为 `0x44000000` 起 64M。 |
 | `host/tftp_once.py` | 电脑上的一次性 TFTP 服务，给板子传文件。 |
 | `host/sercmd.py` | 通过串口在板上执行一条命令。 |

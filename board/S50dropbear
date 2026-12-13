@@ -4,5 +4,9 @@
 DB=/youyan/dropbearmulti
 if [ -x $DB ]; then
     mkdir -p /etc/dropbear
+    # 后面 tmpfs 会盖住 /dev，S00devs 挂的 /dev/pts 还在 mount 表里但看不见。
+    mkdir -p /dev/pts
+    mount -t devpts -o mode=0620,ptmxmode=0666,newinstance none /dev/pts 2>/dev/null || \
+        mount -t devpts -o mode=0620,ptmxmode=0666 none /dev/pts 2>/dev/null || true
     $DB dropbear -R -s -p 22
 fi
