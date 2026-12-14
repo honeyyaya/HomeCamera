@@ -5,8 +5,9 @@
  *   ./rtsp_push rtsp://127.0.0.1:554/live.h265 rtsp://publish:密码@服务器:8554/cam
  *
  * 断了会隔 3 秒再连。目标地址要写成 rtsp://用户:密码@主机:端口/路径。
- * 先连目标再碰本机 554：目标不通时不要占着编码器。转发时目标写不动就丢包，
- * 避免 TCP 重传把 sample_venc 堵死（路由器重启常见）。
+ * 先连目标再碰本机 554：目标不通时不要占着编码器。转发时先进 2MB 队列吸收
+ * 关键帧突发；队列满了就整段丢到下一个 GOP 开头，不推半截坏帧；目标 3 秒写不出
+ * 去就断开重连，避免 TCP 重传把 sample_venc 堵死（路由器重启常见）。
  */
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -30,6 +31,7 @@
 #define HDR_CAP 8192
 #define SDP_CAP 4096
 #define PKT_CAP (256 * 1024)
+#define QCAP (2 * 1024 * 1024)
 
 struct url {
     char host[128];
@@ -805,135 +807,256 @@ static int map_channel(struct track *tracks, int ntracks, int ch)
     return ch;
 }
 
-static int reply_ok(struct conn *c, const char *req)
+static int build_ok(struct conn *c, const char *req, char *resp, int cap)
 {
     char cseq[32];
-    char resp[256];
-    int n;
     if (header_value(req, "CSeq", cseq, sizeof(cseq)) < 0) {
         snprintf(cseq, sizeof(cseq), "1");
     }
-    n = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: %s\r\nSession: %s\r\n\r\n", cseq, c->session);
-    return send_all(c->fd, resp, n);
+    return snprintf(resp, (size_t)cap, "RTSP/1.0 200 OK\r\nCSeq: %s\r\nSession: %s\r\n\r\n", cseq, c->session);
+}
+
+struct outq {
+    unsigned char *buf;
+    int head;
+    int len;
+};
+
+static void q_put(struct outq *q, const void *data, int n)
+{
+    const unsigned char *d = data;
+    int tail = (q->head + q->len) % QCAP;
+    int k = QCAP - tail;
+    if (k > n) {
+        k = n;
+    }
+    memcpy(q->buf + tail, d, (size_t)k);
+    if (n > k) {
+        memcpy(q->buf, d + k, (size_t)(n - k));
+    }
+    q->len += n;
+}
+
+/* 返回本次发出去的字节数，出错返回 -1。写不动就留在队列里。 */
+static int q_flush(int fd, struct outq *q)
+{
+    int total = 0;
+    while (q->len > 0) {
+        int k = QCAP - q->head;
+        int n;
+        if (k > q->len) {
+            k = q->len;
+        }
+        n = (int)send(fd, q->buf + q->head, (size_t)k, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        q->head = (q->head + n) % QCAP;
+        q->len -= n;
+        total += n;
+        if (n < k) {
+            break;
+        }
+    }
+    return total;
+}
+
+/* H.265 RTP 包是否是一个 GOP 的开头：VPS、以 VPS 开头的聚合包、或 IDR 的第一片。 */
+static int is_gop_start(const unsigned char *p, int len)
+{
+    int t;
+    if (len < 15 || (p[0] >> 6) != 2 || (p[0] & 0x1f) != 0) {
+        return 0;
+    }
+    t = (p[12] >> 1) & 0x3f;
+    if (t == 32 || t == 19 || t == 20) {
+        return 1;
+    }
+    if (t == 48 && len >= 19) {
+        return ((p[16] >> 1) & 0x3f) == 32;
+    }
+    if (t == 49 && len >= 15 && (p[14] & 0x80)) {
+        int ft = p[14] & 0x3f;
+        return ft == 19 || ft == 20;
+    }
+    return 0;
 }
 
 static int relay(struct conn *src, struct conn *dst, struct track *tracks, int ntracks)
 {
     unsigned char *pkt = malloc(PKT_CAP);
+    struct outq q;
+    int fwd = 0;
     int count = 0;
-    int flags;
-    int64_t last_ok;
+    int dropped = 0;
+    int dropping = 0;
+    int drop_events = 0;
+    int peak = 0;
+    int64_t last_progress = now_ms();
+    int64_t last_src = last_progress;
+    int64_t last_stat = last_progress;
+
     if (!pkt) {
         return -1;
     }
-    flags = fcntl(dst->fd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(dst->fd, F_SETFL, flags | O_NONBLOCK);
+    q.buf = malloc(QCAP);
+    q.head = 0;
+    q.len = 0;
+    if (!q.buf) {
+        free(pkt);
+        return -1;
     }
-    last_ok = now_ms();
     for (;;) {
         unsigned char kind;
         fd_set rfds;
+        fd_set wfds;
         struct timeval tv;
+        int64_t now;
         int src_ready = src->in_pos < src->in_len;
         int dst_ready = dst->in_pos < dst->in_len;
         int maxfd = src->fd > dst->fd ? src->fd : dst->fd;
+        int sent;
 
         if (!src_ready && !dst_ready) {
             FD_ZERO(&rfds);
+            FD_ZERO(&wfds);
             FD_SET(src->fd, &rfds);
             FD_SET(dst->fd, &rfds);
-            tv.tv_sec = 5;
-            tv.tv_usec = 0;
-            if (select(maxfd + 1, &rfds, NULL, NULL, &tv) <= 0) {
-                free(pkt);
-                return -1;
+            if (q.len > 0) {
+                FD_SET(dst->fd, &wfds);
+            }
+            tv.tv_sec = 0;
+            tv.tv_usec = 500 * 1000;
+            if (select(maxfd + 1, &rfds, q.len > 0 ? &wfds : NULL, NULL, &tv) < 0 && errno != EINTR) {
+                goto fail;
             }
             src_ready = FD_ISSET(src->fd, &rfds);
             dst_ready = FD_ISSET(dst->fd, &rfds);
         }
+        now = now_ms();
+
         if (src_ready) {
+            last_src = now;
             if (peek_byte(src, &kind) < 0) {
-                free(pkt);
-                return -1;
+                goto fail;
             }
             if (kind == '$') {
                 unsigned char hdr[4];
                 int len;
                 int ch;
-                int wr;
                 if (take(src, hdr, 4) < 0) {
-                    free(pkt);
-                    return -1;
+                    goto fail;
                 }
                 len = (hdr[2] << 8) | hdr[3];
                 if (len < 0 || len > PKT_CAP) {
-                    free(pkt);
-                    return -1;
+                    goto fail;
                 }
                 if (len > 0 && take(src, pkt, len) < 0) {
-                    free(pkt);
-                    return -1;
+                    goto fail;
                 }
                 ch = map_channel(tracks, ntracks, hdr[1]);
                 hdr[1] = (unsigned char)ch;
-                wr = wait_writable(dst->fd, 0);
-                if (wr > 0) {
-                    int s1 = send_all(dst->fd, hdr, 4);
-                    int s2 = (len > 0) ? send_all(dst->fd, pkt, len) : 0;
-                    if (s1 == 0 && s2 == 0) {
-                        last_ok = now_ms();
+                if (dropping) {
+                    if ((ch & 1) == 0 && is_gop_start(pkt, len) && QCAP - q.len > QCAP / 2) {
+                        dropping = 0;
+                        note("resume at keyframe");
+                    }
+                }
+                if (!dropping) {
+                    if (QCAP - q.len >= len + 4) {
+                        q_put(&q, hdr, 4);
+                        if (len > 0) {
+                            q_put(&q, pkt, len);
+                        }
+                        if (q.len > peak) {
+                            peak = q.len;
+                        }
+                        fwd++;
                         if (++count % 30000 == 0) {
                             fprintf(stderr, "fwd %d\n", count);
                         }
-                    } else if (s1 == -1 || s2 == -1) {
-                        free(pkt);
-                        return -1;
+                    } else if ((ch & 1) == 0) {
+                        dropping = 1;
+                        drop_events++;
+                        dropped++;
+                        note("queue full, drop until next keyframe");
                     }
-                }
-                if (now_ms() - last_ok > 3000) {
-                    note("dest stalled, drop src");
-                    free(pkt);
-                    return -1;
+                } else {
+                    dropped++;
                 }
             } else {
                 char msg[HDR_CAP];
                 if (read_rtsp(src, msg, sizeof(msg)) < 0) {
-                    free(pkt);
-                    return -1;
+                    goto fail;
                 }
             }
         }
         if (dst_ready) {
             if (peek_byte(dst, &kind) < 0) {
-                free(pkt);
-                return -1;
+                goto fail;
             }
             if (kind == '$') {
                 unsigned char hdr[4];
                 int len;
                 if (take(dst, hdr, 4) < 0) {
-                    free(pkt);
-                    return -1;
+                    goto fail;
                 }
                 len = (hdr[2] << 8) | hdr[3];
                 if (len < 0 || len > PKT_CAP || (len > 0 && take(dst, pkt, len) < 0)) {
-                    free(pkt);
-                    return -1;
+                    goto fail;
                 }
             } else {
                 char msg[HDR_CAP];
                 if (read_rtsp(dst, msg, sizeof(msg)) < 0) {
-                    free(pkt);
-                    return -1;
+                    goto fail;
                 }
-                if (strncmp(msg, "RTSP/", 5) != 0 && reply_ok(dst, msg) < 0) {
-                    free(pkt);
-                    return -1;
+                if (strncmp(msg, "RTSP/", 5) != 0) {
+                    char resp[256];
+                    int n = build_ok(dst, msg, resp, sizeof(resp));
+                    if (QCAP - q.len >= n) {
+                        q_put(&q, resp, n);
+                    }
                 }
             }
         }
+
+        sent = q_flush(dst->fd, &q);
+        if (sent < 0) {
+            goto fail;
+        }
+        if (sent > 0 || q.len == 0) {
+            last_progress = now;
+        } else if (now - last_progress > 3000) {
+            note("dest stalled, drop src");
+            goto fail;
+        }
+        if (now - last_src > 5000) {
+            note("source idle");
+            goto fail;
+        }
+        if (now - last_stat >= 60000) {
+            fprintf(stderr, "stat fwd=%d drop=%d events=%d qpeak=%dk q=%dk\n", fwd, dropped, drop_events,
+                    peak / 1024, q.len / 1024);
+            fwd = 0;
+            dropped = 0;
+            drop_events = 0;
+            peak = 0;
+            last_stat = now;
+        }
     }
+fail:
+    free(q.buf);
+    free(pkt);
+    return -1;
 }
 
 static void conn_init(struct conn *c, int fd, const struct url *u)

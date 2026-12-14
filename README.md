@@ -16,7 +16,7 @@
 - 观看（VLC 选 RTP over RTSP / TCP）：局域网 `rtsp://view:<观看密码>@192.168.0.109:8554/cam`；外面 `rtsp://view:<观看密码>@100.113.33.118:8554/cam`。浏览器 HLS `:8888/cam`，WebRTC `:8889/cam`。
 - 密码在电脑 `D:\HomeCamera\tools\mediamtx\credentials.txt`，不要写进 git。闲置机 MediaMTX：`D:\mediamtx\start.ps1`。
 - 画面 2560×1440 H.265 30fps。相机已正装，开机不再翻转。
-- 这台路由器 DHCP / 管理面会挂、还不回 ping。板子不再因为网关 ping 失败去要 DHCP。`rtsp_push` 先连 109，目标卡住就丢包，避免把 `sample_venc` 挤掉。细节见 [开发记录-路由器重启推流中断.md](开发记录-路由器重启推流中断.md)。
+- 这台路由器 DHCP / 管理面会挂、还不回 ping。板子不再因为网关 ping 失败去要 DHCP。`rtsp_push` 先连 109，带 2MB 发送队列，队列满了整段丢到下一个关键帧，不推半截坏帧；目标卡死 3 秒就重连，避免把 `sample_venc` 挤掉。细节见 [开发记录-路由器重启推流中断.md](开发记录-路由器重启推流中断.md)。
 
 ## 访问板子
 
